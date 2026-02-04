@@ -1,197 +1,256 @@
 """
-训练脚本 - 支持所有模型类型
+训练脚本 - 修复版
 """
-import sys
-import os
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
 import torch
-import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
-import numpy as np
+import argparse
+from pathlib import Path
 from tqdm import tqdm
 import json
-from pathlib import Path
-import argparse
+import math
+import numpy as np
 
-from src.model import DynamicMergeTransformer, count_parameters
-from src.baselines import StandardTransformer, FixedMergeTransformer
+from model import (
+    DynamicMergeTransformer, 
+    StandardTransformer, 
+    StandardTransformerWithMoD,
+    PAD_TOKEN
+)
 
 
-class TextDataset(Dataset):
-    """文本数据集"""
-    def __init__(self, data_path, tokenizer, seq_length=128):
+class ByteDataset(Dataset):
+    """Byte-level数据集"""
+    def __init__(self, data_path, seq_length=128):
         self.seq_length = seq_length
-        
-        print(f"Loading data from {data_path}...")
-        with open(data_path, 'r', encoding='utf-8') as f:
-            text = f.read()
-        
-        print("Tokenizing...")
-        self.tokens = tokenizer.encode(text)
-        self.n_sequences = len(self.tokens) // seq_length
-        print(f"Total tokens: {len(self.tokens)}, Sequences: {self.n_sequences}")
-    
+        self.data = torch.load(data_path)
+        self.pad_token = PAD_TOKEN
+
     def __len__(self):
-        return self.n_sequences
-    
+        return len(self.data)
+
     def __getitem__(self, idx):
-        start = idx * self.seq_length
-        end = start + self.seq_length
-        input_ids = torch.tensor(self.tokens[start:end], dtype=torch.long)
-        labels = torch.tensor(self.tokens[start+1:end+1], dtype=torch.long)
+        seq = self.data[idx]
+        
+        # Truncate or pad
+        if len(seq) > self.seq_length:
+            seq = seq[:self.seq_length]
+        else:
+            seq = seq + [self.pad_token] * (self.seq_length - len(seq))
+        
+        # 注意: 这里返回完整序列，loss计算时再shift
+        input_ids = torch.tensor(seq, dtype=torch.long)
+        labels = torch.tensor(seq, dtype=torch.long)
+        
         return input_ids, labels
 
 
-def create_model(args):
-    """创建模型"""
-    if args.model_type == 'dynamic_merge':
-        model = DynamicMergeTransformer(
-            vocab_size=args.vocab_size,
-            d_model=args.d_model,
-            n_layers=args.n_layers,
-            n_heads=args.n_heads,
-            use_proxy=True,
-            merge_threshold=args.merge_threshold,
-        )
-    elif args.model_type == 'standard':
-        model = StandardTransformer(
-            vocab_size=args.vocab_size,
-            d_model=args.d_model,
-            n_layers=args.n_layers,
-            n_heads=args.n_heads,
-        )
-    elif args.model_type == 'fixed_merge':
-        model = FixedMergeTransformer(
-            vocab_size=args.vocab_size,
-            d_model=args.d_model,
-            n_layers=args.n_layers,
-            n_heads=args.n_heads,
-            merge_ratio=args.merge_ratio,
-        )
-    return model
-
-
-def train_epoch(model, dataloader, optimizer, scheduler, device):
-    """训练一个epoch"""
-    model.train()
-    total_loss = 0
-    
-    for input_ids, labels in tqdm(dataloader, desc='Training'):
-        input_ids = input_ids.to(device)
-        labels = labels.to(device)
-        
-        loss, _ = model(input_ids, labels)
-        
-        optimizer.zero_grad()
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        optimizer.step()
-        if scheduler:
-            scheduler.step()
-        
-        total_loss += loss.item()
-    
-    return total_loss / len(dataloader)
-
-
-@torch.no_grad()
-def evaluate(model, dataloader, device):
-    """评估"""
-    model.eval()
-    total_loss = 0
-    
-    for input_ids, labels in tqdm(dataloader, desc='Evaluating'):
-        input_ids = input_ids.to(device)
-        labels = labels.to(device)
-        loss, _ = model(input_ids, labels)
-        total_loss += loss.item()
-    
-    avg_loss = total_loss / len(dataloader)
-    return avg_loss, np.exp(avg_loss)
-
-
-def main(args):
+def train(args):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f"Device: {device}")
-    
-    # Tokenizer
-    from transformers import GPT2Tokenizer
-    tokenizer = GPT2Tokenizer.from_pretrained('gpt2')
-    args.vocab_size = tokenizer.vocab_size
-    
-    # 数据
+    print(f"Using device: {device}")
+
+    # Data
     data_dir = Path(args.data_path)
-    train_data = TextDataset(data_dir / 'train.txt', tokenizer, args.seq_length)
-    val_data = TextDataset(data_dir / 'val.txt', tokenizer, args.seq_length)
+    train_data = ByteDataset(data_dir / 'train.pt', args.seq_length)
+    val_data = ByteDataset(data_dir / 'validation.pt', args.seq_length)
+
+    train_loader = DataLoader(
+        train_data, 
+        batch_size=args.batch_size, 
+        shuffle=True,
+        num_workers=0,
+        pin_memory=True if device.type == 'cuda' else False
+    )
+    val_loader = DataLoader(
+        val_data, 
+        batch_size=args.batch_size,
+        num_workers=0
+    )
+
+    print(f"Train samples: {len(train_data)}, Val samples: {len(val_data)}")
+
+    # Model
+    model_kwargs = {
+        'd_model': args.d_model,
+        'n_layers': args.n_layers,
+        'n_heads': args.n_heads,
+        'dropout': args.dropout,
+    }
     
-    train_loader = DataLoader(train_data, batch_size=args.batch_size, shuffle=True)
-    val_loader = DataLoader(val_data, batch_size=args.batch_size, shuffle=False)
+    if args.model_type == 'dynamic':
+        model = DynamicMergeTransformer(
+            **model_kwargs,
+            temperature=args.temperature,
+            capacity_factor=args.capacity_factor
+        )
+    elif args.model_type == 'standard_mod':
+        model = StandardTransformerWithMoD(
+            **model_kwargs,
+            capacity_factor=args.capacity_factor
+        )
+    else:
+        model = StandardTransformer(**model_kwargs)
+
+    model.to(device)
+    print(f"Model: {args.model_type}, Params: {model.count_params():,}")
+
+    # Optimizer
+    optimizer = AdamW(
+        model.parameters(), 
+        lr=args.lr,
+        weight_decay=0.01,
+        betas=(0.9, 0.95)
+    )
     
-    # 模型
-    print(f"\nCreating {args.model_type} model...")
-    model = create_model(args).to(device)
-    params = count_parameters(model)
-    print(f"Parameters: {params['total_M']:.2f}M")
-    
-    # 优化器
-    optimizer = AdamW(model.parameters(), lr=args.learning_rate, weight_decay=0.01)
-    scheduler = CosineAnnealingLR(optimizer, T_max=len(train_loader)*args.epochs)
-    
-    # 训练
+    # Scheduler
+    total_steps = len(train_loader) * args.epochs
+    scheduler = CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=1e-6)
+
+    # Save directory
     save_dir = Path(args.save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
     
     best_val_loss = float('inf')
     log = []
-    
+
+    # Training loop
     for epoch in range(args.epochs):
+        model.train()
+        total_loss = 0
+        total_aux_loss = 0
+        merge_counts = []
+
+        pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{args.epochs}")
+        
+        for batch_idx, (input_ids, labels) in enumerate(pbar):
+            input_ids = input_ids.to(device)
+            labels = labels.to(device)
+            
+            # Forward (注意：模型内部会做shift)
+            optimizer.zero_grad()  # ✓ 先清零
+            
+            if args.model_type == 'dynamic':
+                loss, logits, merge_info = model(
+                    input_ids, labels, 
+                    return_merge_info=True,
+                    epoch=epoch, 
+                    total_epochs=args.epochs
+                )
+                # 记录merge信息
+                if merge_info['merge_probs']:
+                    avg_merge = sum(
+                        (p > 0.5).float().mean().item() 
+                        for p in merge_info['merge_probs']
+                    ) / len(merge_info['merge_probs'])
+                    merge_counts.append(avg_merge)
+            else:
+                loss, logits = model(input_ids, labels)
+            
+            # Backward
+            loss.backward()
+            
+            # Gradient clipping
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            
+            # Update
+            optimizer.step()
+            scheduler.step()
+            
+            total_loss += loss.item()
+            
+            # Update progress bar
+            pbar.set_postfix({
+                'loss': f"{loss.item():.4f}",
+                'lr': f"{optimizer.param_groups[0]['lr']:.2e}",
+                'grad': f"{grad_norm:.2f}"
+            })
+
+        avg_train_loss = total_loss / len(train_loader)
+        train_ppl = math.exp(min(avg_train_loss, 20))
+
+        # Validation
+        model.eval()
+        val_loss = 0
+        with torch.no_grad():
+            for input_ids, labels in val_loader:
+                input_ids = input_ids.to(device)
+                labels = labels.to(device)
+                loss, _ = model(input_ids, labels)
+                val_loss += loss.item()
+
+        avg_val_loss = val_loss / len(val_loader)
+        val_ppl = math.exp(min(avg_val_loss, 20))
+
+        # Log
+        epoch_log = {
+            'epoch': epoch + 1,
+            'train_loss': avg_train_loss,
+            'train_ppl': train_ppl,
+            'val_loss': avg_val_loss,
+            'val_ppl': val_ppl,
+            'lr': optimizer.param_groups[0]['lr']
+        }
+        
+        if merge_counts:
+            epoch_log['avg_merge_ratio'] = sum(merge_counts) / len(merge_counts)
+        
+        log.append(epoch_log)
+
+        # Print
         print(f"\nEpoch {epoch+1}/{args.epochs}")
-        
-        train_loss = train_epoch(model, train_loader, optimizer, scheduler, device)
-        val_loss, val_ppl = evaluate(model, val_loader, device)
-        
-        print(f"Train Loss: {train_loss:.4f}")
-        print(f"Val Loss: {val_loss:.4f}, Perplexity: {val_ppl:.2f}")
-        
-        log.append({'epoch': epoch+1, 'train_loss': train_loss, 
-                   'val_loss': val_loss, 'val_perplexity': val_ppl})
-        
-        # 保存
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
-            checkpoint = {
-                'model_state_dict': model.state_dict(),
-                'args': vars(args),
-                'epoch': epoch,
-            }
-            torch.save(checkpoint, save_dir / 'best.pt')
-            print(f"✅ New best model saved!")
-    
-    # 保存日志
+        print(f"  Train Loss: {avg_train_loss:.4f} | PPL: {train_ppl:.2f}")
+        print(f"  Val Loss:   {avg_val_loss:.4f} | PPL: {val_ppl:.2f}")
+        if merge_counts:
+            print(f"  Avg Merge Ratio: {epoch_log['avg_merge_ratio']:.2%}")
+
+        # Save best
+        if avg_val_loss < best_val_loss:
+            best_val_loss = avg_val_loss
+            torch.save(model.state_dict(), save_dir / 'best.pt')
+            print(f"  ✓ New best model saved!")
+
+        # Save checkpoint
+        torch.save({
+            'epoch': epoch + 1,
+            'model_state_dict': model.state_dict(),
+            'optimizer_state_dict': optimizer.state_dict(),
+            'val_loss': avg_val_loss,
+        }, save_dir / 'last.pt')
+
+    # Save log
     with open(save_dir / 'log.json', 'w') as f:
         json.dump(log, f, indent=2)
     
-    print(f"\n✅ Training completed! Best Val Perplexity: {np.exp(best_val_loss):.2f}")
+    print(f"\nTraining completed!")
+    print(f"Best Val Loss: {best_val_loss:.4f} | PPL: {math.exp(best_val_loss):.2f}")
+    print(f"Results saved to {save_dir}")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument('--model_type', type=str, default='dynamic_merge',
-                       choices=['dynamic_merge', 'standard', 'fixed_merge'])
-    parser.add_argument('--data_path', type=str, default='data/tiny')
-    parser.add_argument('--save_dir', type=str, default='results/dynamic_merge')
+    
+    # Model
+    parser.add_argument('--model_type', type=str, default='dynamic',
+                       choices=['dynamic', 'standard', 'standard_mod'])
     parser.add_argument('--d_model', type=int, default=256)
     parser.add_argument('--n_layers', type=int, default=4)
     parser.add_argument('--n_heads', type=int, default=4)
+    parser.add_argument('--dropout', type=float, default=0.1)
+    parser.add_argument('--temperature', type=float, default=1.0)
+    parser.add_argument('--capacity_factor', type=float, default=0.5)
+    
+    # Data
+    parser.add_argument('--data_path', type=str, default='data/tiny')
     parser.add_argument('--seq_length', type=int, default=128)
-    parser.add_argument('--batch_size', type=int, default=32)
+    
+    # Training
+    parser.add_argument('--batch_size', type=int, default=8)
     parser.add_argument('--epochs', type=int, default=10)
-    parser.add_argument('--learning_rate', type=float, default=3e-4)
-    parser.add_argument('--merge_threshold', type=float, default=0.5)
-    parser.add_argument('--merge_ratio', type=float, default=0.5)
+    parser.add_argument('--lr', type=float, default=3e-4)
+    
+    # Output
+    parser.add_argument('--save_dir', type=str, default='results/dynamic')
     
     args = parser.parse_args()
-    main(args)
+    train(args)

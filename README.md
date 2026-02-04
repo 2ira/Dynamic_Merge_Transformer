@@ -119,6 +119,9 @@ dynamic_merge_final/
     ├── merge_comparison.png
     └── merge_statistics.png
 
+pip install wandb
+wandb login
+
 🚀 快速开始（5分钟）
 1. 安装依赖
 pip install -r requirements.txt
@@ -188,7 +191,6 @@ python src/train.py --data_path data/processed --epochs 10
 conda create -n dynamic_merge python=3.9
 conda activate dynamic_merge
 pip install torch transformers matplotlib seaborn tqdm numpy prettytable
-
 
 ## prepare for data
 python prepare_data.py --data_dir ./data --create_tiny

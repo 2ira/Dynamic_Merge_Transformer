@@ -1,104 +1,109 @@
 """
-Data Preparation Script
-Download and preprocess OpenWebText
+数据准备脚本
 """
-
+import torch
 from pathlib import Path
-from datasets import load_dataset
-from tqdm import tqdm
+import argparse
+
+# Constants
+PAD_TOKEN = 256
+BOS_TOKEN = 257
+EOS_TOKEN = 258
 
 
-def prepare_openwebtext(data_dir="./data", max_chars=None):
-    """
-    准备 OpenWebText 数据集
-    """
+def text_to_bytes(text):
+    """文本转byte序列"""
+    return [BOS_TOKEN] + list(text.encode('utf-8')) + [EOS_TOKEN]
+
+
+def prepare_wikitext(data_dir="./data", tiny=False):
+    """准备WikiText数据"""
+    try:
+        from datasets import load_dataset
+    except ImportError:
+        print("Please install: pip install datasets")
+        return
+    
     data_dir = Path(data_dir)
-    processed_dir = data_dir / "processed"
-    processed_dir.mkdir(parents=True, exist_ok=True)
-
-    print("Loading OpenWebText from HuggingFace...")
-    dataset = load_dataset("openwebtext", split="train")
-
-    splits = {
-        "train": [],
-        "val": [],
-        "test": [],
-    }
-
-    # 简单切分（OpenWebText 没有官方 val/test）
-    n = len(dataset)
-    train_end = int(0.98 * n)
-    val_end = int(0.99 * n)
-
-    for i, item in tqdm(enumerate(dataset), total=n):
-        text = item["text"].strip()
-        if not text:
-            continue
-
-        if i < train_end:
-            splits["train"].append(text)
-        elif i < val_end:
-            splits["val"].append(text)
-        else:
-            splits["test"].append(text)
-
-        if max_chars:
-            total_chars = sum(len(x) for x in splits["train"])
-            if total_chars > max_chars:
+    out_dir = data_dir / ("tiny" if tiny else "processed")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    
+    print("Loading WikiText-103...")
+    dataset = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1")
+    
+    max_chars = 500_000 if tiny else 500_000_000
+    
+    for split in ["train", "validation", "test"]:
+        sequences = []
+        total_chars = 0
+        
+        print(f"Processing {split}...")
+        for item in dataset[split]:
+            text = item["text"].strip()
+            if not text or text.startswith("="):
+                continue
+            
+            byte_seq = text_to_bytes(text)
+            if len(byte_seq) < 10:
+                continue
+            
+            sequences.append(byte_seq)
+            total_chars += len(text)
+            
+            if total_chars >= max_chars:
                 break
-
-    for split, texts in splits.items():
-        out_file = processed_dir / f"{split}.txt"
-        print(f"Writing {split} to {out_file}")
-        with open(out_file, "w", encoding="utf-8") as f:
-            f.write("\n".join(texts))
-
-        print(f"  {split}: {sum(len(t) for t in texts):,} chars")
-
-    print("\n✅ OpenWebText preparation completed!")
-    return processed_dir
+        
+        torch.save(sequences, out_dir / f"{split}.pt")
+        print(f"  {split}: {len(sequences)} sequences, {total_chars:,} chars")
 
 
-def create_tiny_dataset(data_dir="./data", max_lines=2000):
-    """
-    Tiny dataset for fast debugging
-    """
+def prepare_synthetic(data_dir="./data", n_samples=2000):
+    """生成合成数据用于快速测试"""
+    import random
+    random.seed(42)
+    
     data_dir = Path(data_dir)
-    processed_dir = data_dir / "processed"
-    tiny_dir = data_dir / "tiny"
-    tiny_dir.mkdir(exist_ok=True)
-
-    for split in ["train", "val"]:
-        src = processed_dir / f"{split}.txt"
-        dst = tiny_dir / f"{split}.txt"
-
-        lines = []
-        with open(src, "r", encoding="utf-8") as f:
-            for i, line in enumerate(f):
-                if i >= max_lines:
-                    break
-                lines.append(line.strip())
-
-        with open(dst, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines))
-
-        print(f"Tiny {split}: {len(lines)} lines")
-
-    print("\n✅ Tiny dataset created!")
-    return tiny_dir
+    out_dir = data_dir / "synthetic"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    
+    # 测试模式
+    patterns = [
+        "the quick brown fox jumps over the lazy dog",
+        "hello world this is a test message",
+        "abcdefghijklmnopqrstuvwxyz",
+        "aaaaabbbbbccccc repeating characters",  # 重复字符 - 应该被merge
+        "the the the same same word",  # 重复词 - 应该被merge
+        "programming is fun and interesting",
+        "spaces   between   words",  # 多空格
+        "1234567890 numbers",
+    ]
+    
+    sequences = []
+    for _ in range(n_samples):
+        n_patterns = random.randint(1, 4)
+        text = " ".join(random.choices(patterns, k=n_patterns))
+        sequences.append(text_to_bytes(text))
+    
+    # Split
+    n_train = int(n_samples * 0.8)
+    n_val = int(n_samples * 0.1)
+    
+    torch.save(sequences[:n_train], out_dir / "train.pt")
+    torch.save(sequences[n_train:n_train+n_val], out_dir / "validation.pt")
+    torch.save(sequences[n_train+n_val:], out_dir / "test.pt")
+    
+    print(f"Synthetic data saved to {out_dir}")
+    print(f"  Train: {n_train}, Val: {n_val}, Test: {n_samples-n_train-n_val}")
 
 
 if __name__ == "__main__":
-    import argparse
-
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data_dir", type=str, default="./data")
-    parser.add_argument("--create_tiny", action="store_true")
-    parser.add_argument("--max_chars", type=int, default=None,
-                        help="Optional cap for quick experiments")
+    parser.add_argument("--data_dir", default="./data")
+    parser.add_argument("--tiny", action="store_true")
+    parser.add_argument("--synthetic", action="store_true")
     args = parser.parse_args()
-
-    prepare_openwebtext(args.data_dir, args.max_chars)
-
-    if args.create_tiny:
-        create_tiny_dataset(args.data_dir)
+    
+    if args.synthetic:
+        prepare_synthetic(args.data_dir)
+    else:
+        prepare_wikitext(args.data_dir, args.tiny)

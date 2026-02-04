@@ -1,0 +1,22 @@
+{
+  "model_type": "dynamic",
+  "checkpoint": "./results/dynamic/best.pt",
+  "results": {
+    "loss": 2.629278513634231,
+    "ppl": 13.863763776379404,
+    "avg_merge_ratio": 0.3760491321668213,
+    "seq_lens": [
+      128,
+      101,
+      79,
+      62
+    ]
+  },
+  "flops": {
+    "standard": 301989888,
+    "standard_mod": 408944640,
+    "dynamic": 205303808,
+    "reduction_vs_standard": 0.32016330295138884,
+    "reduction_vs_mod": 0.49796674679487174
+  }
+}
