@@ -6,16 +6,10 @@ import argparse
 from pathlib import Path
 import numpy as np
 import json
+import math
 
-from model import (
-    DynamicMergeTransformer, 
-    StandardTransformer,
-    StandardTransformerWithMoD,
-    PAD_TOKEN
-)
-from train import ByteDataset
-from torch.utils.data import DataLoader
-
+# 从train导入新的数据集类
+from train import OptimizedByteDataset
 
 def evaluate(model, loader, device, model_type='standard'):
     """评估模型"""
@@ -31,27 +25,52 @@ def evaluate(model, loader, device, model_type='standard'):
             labels = labels.to(device)
             
             # 计算non-padding tokens
-            mask = (labels != PAD_TOKEN).float()
+            # 注意：这里假设PAD_TOKEN=256，需要根据实际模型调整
+            mask = (labels != 256).float()  # PAD_TOKEN
             n_tokens = mask.sum().item()
             
             if model_type == 'dynamic':
-                loss, logits, merge_info = model(
-                    input_ids, labels, 
-                    return_merge_info=True
-                )
+                # 动态模型可能返回多个值
+                outputs = model(input_ids, labels)
+                
+                # 解析返回值
+                if isinstance(outputs, tuple):
+                    if len(outputs) == 3:
+                        loss, logits, merge_info = outputs
+                    elif len(outputs) == 2:
+                        loss, logits = outputs
+                        merge_info = None
+                    else:
+                        loss = outputs[0] if len(outputs) > 0 else outputs
+                        logits = None
+                        merge_info = None
+                else:
+                    loss = outputs
+                    logits = None
+                    merge_info = None
+                
                 # 记录merge信息
-                if merge_info['merge_probs']:
-                    for probs in merge_info['merge_probs']:
-                        merge_ratios.append((probs > 0.5).float().mean().item())
-                seq_lens_log.append(merge_info['seq_lens'])
+                if merge_info and isinstance(merge_info, dict):
+                    if 'merge_probs' in merge_info and merge_info['merge_probs']:
+                        for probs in merge_info['merge_probs']:
+                            if isinstance(probs, torch.Tensor):
+                                merge_ratios.append((probs > 0.5).float().mean().item())
+                    
+                    if 'seq_lens' in merge_info:
+                        seq_lens_log.append(merge_info['seq_lens'])
             else:
-                loss, _ = model(input_ids, labels)
+                # 标准模型
+                outputs = model(input_ids, labels)
+                if isinstance(outputs, tuple):
+                    loss = outputs[0]
+                else:
+                    loss = outputs
             
             total_loss += loss.item() * n_tokens
             total_tokens += n_tokens
     
-    avg_loss = total_loss / total_tokens
-    ppl = np.exp(min(avg_loss, 20))
+    avg_loss = total_loss / total_tokens if total_tokens > 0 else float('inf')
+    ppl = math.exp(min(avg_loss, 20))
     
     results = {
         'loss': avg_loss,
@@ -60,12 +79,13 @@ def evaluate(model, loader, device, model_type='standard'):
     
     if merge_ratios:
         results['avg_merge_ratio'] = np.mean(merge_ratios)
-        results['seq_lens'] = seq_lens_log[-1] if seq_lens_log else []
+        if seq_lens_log:
+            results['seq_lens'] = seq_lens_log[-1]
     
     return results
 
 
-def compute_flops_comparison(seq_len, d_model=256, n_layers=4, 
+def compute_flops_comparison(seq_len, d_model=512, n_layers=6, 
                              merge_ratio=0.3, capacity_factor=0.5):
     """
     计算不同模型的FLOPs对比
@@ -114,8 +134,8 @@ def compute_flops_comparison(seq_len, d_model=256, n_layers=4,
         'standard': standard_flops,
         'standard_mod': mod_flops,
         'dynamic': dynamic_flops,
-        'reduction_vs_standard': 1 - dynamic_flops / standard_flops,
-        'reduction_vs_mod': 1 - dynamic_flops / mod_flops,
+        'reduction_vs_standard': 1 - dynamic_flops / standard_flops if standard_flops > 0 else 0,
+        'reduction_vs_mod': 1 - dynamic_flops / mod_flops if mod_flops > 0 else 0,
     }
 
 
@@ -123,34 +143,81 @@ def main(args):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f"Using device: {device}")
 
-    # Data
-    val_data = ByteDataset(Path(args.data_path) / 'validation.pt', args.seq_length)
-    val_loader = DataLoader(val_data, batch_size=args.batch_size)
+    # 导入模型
+    from model import (
+        DynamicMergeTransformer, 
+        StandardTransformer,
+        StandardTransformerWithMoD
+    )
+    
+    # Data - 使用新的数据集类
+    data_dir = Path(args.data_path)
+    
+    if (data_dir / 'validation.npy').exists():
+        val_data = OptimizedByteDataset(str(data_dir / 'validation.npy'), args.seq_length)
+    elif (data_dir / 'val.npy').exists():
+        val_data = OptimizedByteDataset(str(data_dir / 'val.npy'), args.seq_length)
+    else:
+        print(f"Error: No validation data found in {data_dir}")
+        return
+    
+    val_loader = torch.utils.data.DataLoader(
+        val_data, 
+        batch_size=args.batch_size,
+        num_workers=4,
+        pin_memory=True
+    )
     print(f"Val samples: {len(val_data)}")
 
     # Model
     model_kwargs = {
-        'd_model': 256,
-        'n_layers': 4,
-        'n_heads': 4,
+        'd_model': args.d_model,
+        'n_layers': args.n_layers,
+        'n_heads': args.n_heads,
+        'dropout': args.dropout,
     }
     
     if args.model_type == 'dynamic':
-        model = DynamicMergeTransformer(**model_kwargs)
+        model = DynamicMergeTransformer(
+            **model_kwargs,
+            temperature=args.temperature,
+            capacity_factor=args.capacity_factor
+        )
     elif args.model_type == 'standard_mod':
-        model = StandardTransformerWithMoD(**model_kwargs)
+        model = StandardTransformerWithMoD(
+            **model_kwargs,
+            capacity_factor=args.capacity_factor
+        )
     else:
         model = StandardTransformer(**model_kwargs)
 
     # Load checkpoint
+    print(f"Loading checkpoint from {args.checkpoint}")
     checkpoint = torch.load(args.checkpoint, map_location=device)
-    if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
-        model.load_state_dict(checkpoint['model_state_dict'])
-    else:
-        model.load_state_dict(checkpoint)
     
+    # 处理可能的数据并行包装
+    if isinstance(checkpoint, dict):
+        if 'model_state_dict' in checkpoint:
+            state_dict = checkpoint['model_state_dict']
+        elif 'state_dict' in checkpoint:
+            state_dict = checkpoint['state_dict']
+        else:
+            state_dict = checkpoint
+    else:
+        state_dict = checkpoint
+    
+    # 移除"module."前缀（如果使用了DataParallel）
+    if any(key.startswith('module.') for key in state_dict.keys()):
+        state_dict = {k.replace('module.', ''): v for k, v in state_dict.items()}
+    
+    model.load_state_dict(state_dict, strict=False)
     model.to(device)
-    print(f"Model: {args.model_type}, Params: {model.count_params():,}")
+    
+    # 计算参数数量
+    def count_params(model):
+        return sum(p.numel() for p in model.parameters() if p.requires_grad)
+    
+    print(f"Model: {args.model_type}, Parameters: {count_params(model):,}")
 
     # Evaluate
     results = evaluate(model, val_loader, device, args.model_type)
@@ -163,12 +230,16 @@ def main(args):
     
     if 'avg_merge_ratio' in results:
         print(f"  Avg Merge Ratio: {results['avg_merge_ratio']:.2%}")
-        print(f"  Seq Lengths: {results['seq_lens']}")
+        if 'seq_lens' in results:
+            print(f"  Seq Lengths: {results['seq_lens']}")
     
     # FLOPs comparison
     flops = compute_flops_comparison(
         args.seq_length,
-        merge_ratio=results.get('avg_merge_ratio', 0.3)
+        d_model=args.d_model,
+        n_layers=args.n_layers,
+        merge_ratio=results.get('avg_merge_ratio', 0.3),
+        capacity_factor=args.capacity_factor
     )
     
     print(f"\n{'='*50}")
@@ -185,6 +256,14 @@ def main(args):
         output = {
             'model_type': args.model_type,
             'checkpoint': str(args.checkpoint),
+            'config': {
+                'd_model': args.d_model,
+                'n_layers': args.n_layers,
+                'n_heads': args.n_heads,
+                'seq_length': args.seq_length,
+                'capacity_factor': args.capacity_factor,
+                'temperature': args.temperature if args.model_type == 'dynamic' else None,
+            },
             'results': results,
             'flops': flops,
         }
@@ -197,10 +276,19 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument('--model_type', type=str, required=True,
                        choices=['dynamic', 'standard', 'standard_mod'])
-    parser.add_argument('--data_path', type=str, default='data/tiny')
+    parser.add_argument('--data_path', type=str, default='./data/processed_50M')
     parser.add_argument('--checkpoint', type=str, required=True)
-    parser.add_argument('--seq_length', type=int, default=128)
-    parser.add_argument('--batch_size', type=int, default=8)
+    parser.add_argument('--seq_length', type=int, default=256)
+    parser.add_argument('--batch_size', type=int, default=32)
+    
+    # 模型配置
+    parser.add_argument('--d_model', type=int, default=512)
+    parser.add_argument('--n_layers', type=int, default=6)
+    parser.add_argument('--n_heads', type=int, default=8)
+    parser.add_argument('--dropout', type=float, default=0.1)
+    parser.add_argument('--temperature', type=float, default=1.0)
+    parser.add_argument('--capacity_factor', type=float, default=0.5)
+    
     parser.add_argument('--output', type=str, default=None,
                        help='Output JSON file for results')
     args = parser.parse_args()

@@ -1,0 +1,23 @@
+{
+  "model_type": "dynamic",
+  "checkpoint": "./results_50M/dynamic/best.pt",
+  "config": {
+    "d_model": 512,
+    "n_layers": 6,
+    "n_heads": 8,
+    "seq_length": 512,
+    "capacity_factor": 0.5,
+    "temperature": 1.0
+  },
+  "results": {
+    "loss": 2.9654415721893312,
+    "ppl": 19.40326929416925
+  },
+  "flops": {
+    "standard": 8053063680,
+    "standard_mod": 11072962560,
+    "dynamic": 4765767680,
+    "reduction_vs_standard": 0.40820439656575525,
+    "reduction_vs_mod": 0.5696031975023674
+  }
+}

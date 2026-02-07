@@ -1,0 +1,23 @@
+{
+  "model_type": "standard",
+  "checkpoint": "./results_50M/standard/best.pt",
+  "config": {
+    "d_model": 512,
+    "n_layers": 6,
+    "n_heads": 8,
+    "seq_length": 512,
+    "capacity_factor": 0.5,
+    "temperature": null
+  },
+  "results": {
+    "loss": 3.1638971843719483,
+    "ppl": 23.66263411556142
+  },
+  "flops": {
+    "standard": 8053063680,
+    "standard_mod": 11072962560,
+    "dynamic": 4765767680,
+    "reduction_vs_standard": 0.40820439656575525,
+    "reduction_vs_mod": 0.5696031975023674
+  }
+}

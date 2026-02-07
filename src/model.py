@@ -417,7 +417,6 @@ class DynamicMergeTransformer(nn.Module):
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
 
 
-
 class StandardTransformer(nn.Module):
     def __init__(self, d_model=256, n_layers=4, n_heads=4, dropout=0.1):
         super().__init__()
